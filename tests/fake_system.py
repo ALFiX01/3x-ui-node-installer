@@ -40,6 +40,12 @@ elif command == "ss":
             print("LISTEN 0 128 127.0.0.1:4772 0.0.0.0:*")
         elif "sport = :8443" in args and Path("inbounds.json").exists():
             print("LISTEN 0 128 0.0.0.0:8443 0.0.0.0:*")
+        elif "-lun" in args and "sport = :443" in args and Path("inbounds.json").exists():
+            if any(x['protocol'] == 'hysteria' for x in json.loads(Path('inbounds.json').read_text())):
+                print("UNCONN 0 0 0.0.0.0:443 0.0.0.0:*")
+elif command == "ufw":
+    if args == ['status']:
+        print('Status: active')
 elif command == "stat":
     # Windows Git Bash does not implement Unix ownership/modes; main still checks them.
     print("0:700" if Path(args[-1]).is_dir() else "0:600")
@@ -90,19 +96,36 @@ elif command == "curl":
         fail("download")
         output = "#!/bin/bash\npython3 fake_system.py upstream\n"
     elif url.endswith("/csrf-token"):
-        output = json.dumps({"success": True, "obj": "fake-csrf"})
+        cookies = Path(args[args.index("-b") + 1])
+        authenticated = cookies.exists() and cookies.read_text() == "authenticated-cookie"
+        if authenticated:
+            fail("csrf-refresh")
+        Path(args[args.index("-c") + 1]).write_text(
+            "authenticated-cookie" if authenticated else "anonymous-cookie")
+        output = json.dumps({"success": True, "obj": "authenticated-csrf" if authenticated else "anonymous-csrf"})
     elif url.endswith("/login"):
+        cookies = Path(args[args.index("-b") + 1])
+        if cookies.read_text() != "anonymous-cookie" or "X-CSRF-Token: anonymous-csrf" not in args:
+            raise SystemExit(22)
         login = json.loads(Path("login.json").read_text())
         expected = ["username=" + login["XUI_USERNAME"], "password=" + login["XUI_PASSWORD"]]
         output = json.dumps({"success": all(x in args for x in expected)})
+        # 3x-ui clears the anonymous session (and its CSRF token) on login.
+        Path(args[args.index("-c") + 1]).write_text("authenticated-cookie")
     elif url.endswith("/inbounds/list"):
         entries = json.loads(Path("inbounds.json").read_text()) if Path("inbounds.json").exists() else []
         output = json.dumps({"success": True, "obj": entries})
     elif url.endswith("/inbounds/add"):
+        cookies = Path(args[args.index("-b") + 1])
+        if cookies.read_text() != "authenticated-cookie" or "X-CSRF-Token: authenticated-csrf" not in args:
+            print("CSRF validation failed, request rejected", file=sys.stderr)
+            raise SystemExit(22)
         payload = json.loads(Path(args[args.index("--data-binary") + 1][1:]).read_text())
         entries = json.loads(Path("inbounds.json").read_text()) if Path("inbounds.json").exists() else []
         entries.append(payload)
         Path("inbounds.json").write_text(json.dumps(entries))
+        if payload['protocol'] == 'hysteria':
+            fail('hysteria-add-response')
         fail("add-response")
         output = '{"success":true}'
     elif url.endswith("/server/status"):

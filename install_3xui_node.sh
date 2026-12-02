@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Reconstructed from the referenced conversation; not the original attachment.
 # Fresh Ubuntu 22.04/24.04 VPS only. Run: sudo bash install_3xui_node.sh
-# Requires direct DNS (no CDN proxy) and inbound TCP 80, 443, 8443.
+# Requires direct DNS (no CDN proxy), inbound TCP 80, 443, 8443 and UDP 443.
 set -Eeuo pipefail
 umask 077
 stage='Проверка VPS'
@@ -9,7 +9,7 @@ step_number=0
 diagnostic_service=''
 credentials_file=''
 state_fields=(panel cover email username password base private public short client_id
-    install_started install_done configured token_started inbound_done completed)
+    install_started install_done configured token_started inbound_done completed hy2_auth hy2_done)
 
 # Check the actual output stream: reports and redirected logs stay plain text.
 ui_line() {
@@ -37,9 +37,9 @@ save_state() {
     python3 - "$state_dir/state.json" "${values[@]}" <<'PY'
 import json, os, sys, tempfile
 path = sys.argv[1]
-names = 'panel cover email username password base private public short client_id install_started install_done configured token_started inbound_done completed'.split()
+names = 'panel cover email username password base private public short client_id install_started install_done configured token_started inbound_done completed hy2_auth hy2_done'.split()
 data = dict(zip(names, sys.argv[2:]))
-data['version'] = 1
+data['version'] = 2
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
 try:
     with os.fdopen(fd, 'w') as f:
@@ -67,20 +67,28 @@ d = json.load(open(sys.argv[1], encoding='utf-8'))
 def require(ok):
     if not ok:
         raise SystemExit('Invalid or unsupported installation state; no changes made.')
-names = 'panel cover email username password base private public short client_id install_started install_done configured token_started inbound_done completed'.split()
-require(d.get('version') == 1)
+names = 'panel cover email username password base private public short client_id install_started install_done configured token_started inbound_done completed hy2_auth hy2_done'.split()
+legacy = d.get('version') == 1
+if legacy:
+    d.update(version=2, hy2_auth='', hy2_done='0')
+require(d.get('version') == 2)
 require(all(isinstance(d.get(n), str) and not any(c in d[n] for c in '\n\r\0') for n in names))
 for n, size in [('username', 10), ('password', 24), ('base', 18)]:
     require(re.fullmatch('[0-9a-f]{%d}' % size, d[n]) is not None)
-for n in names[10:]:
+for n in ('install_started', 'install_done', 'configured', 'token_started', 'inbound_done', 'completed', 'hy2_done'):
     require(d[n] in ('0', '1'))
 require(d['install_done'] <= d['install_started'] and d['configured'] <= d['install_done'])
 require(d['completed'] <= d['inbound_done'] and d['completed'] <= d['token_started'])
+require(legacy or d['completed'] <= d['hy2_done'])
+require(not d['hy2_auth'] or re.fullmatch('[0-9a-f]{48}', d['hy2_auth']) is not None)
+require(d['hy2_done'] == '0' or bool(d['hy2_auth']))
 if any(d[n] for n in ('private', 'public', 'short', 'client_id')):
     require(all(re.fullmatch('[A-Za-z0-9_-]{43}', d[n]) for n in ('private', 'public')))
     require(re.fullmatch('[0-9a-f]{16}', d['short']) is not None)
     require(str(uuid.UUID(d['client_id'])) == d['client_id'])
 require(d['inbound_done'] == '0' or bool(d['private']))
+if legacy:
+    d['completed'] = '0'
 print('\n'.join(d[n] for n in names))
 PY
     )
@@ -193,17 +201,46 @@ print(f'vless://{client_id}@{domain}:8443?{query}#VLESS-Reality')
 PY
 }
 
-# Cookie-based POST requests, including login, require a session CSRF token.
-panel_login() {
-    local url=$1 user=$2 pass=$3 cookies=$4
-    csrf_token=$(curl -fsS --noproxy '*' --connect-timeout 5 --max-time 15 \
+make_hysteria_payload() {
+    python3 - "$@" <<'PY'
+import json, re, sys, urllib.parse
+domain, auth, output = sys.argv[1:]
+assert re.fullmatch('[0-9a-f]{48}', auth), 'Invalid Hysteria2 authentication token'
+settings = {'version': 2, 'clients': [{'auth': auth, 'email': 'node-hysteria2-client',
+    'enable': True, 'limitIp': 0, 'totalGB': 0, 'expiryTime': 0, 'subId': auth[:16]}]}
+cert_dir = '/etc/letsencrypt/live/' + domain
+stream = {'network': 'hysteria', 'security': 'tls',
+    'hysteriaSettings': {'version': 2, 'udpIdleTimeout': 60},
+    'tlsSettings': {'serverName': domain, 'minVersion': '1.3', 'maxVersion': '1.3',
+        'alpn': ['h3'], 'settings': {'fingerprint': ''},
+        'certificates': [{'certificateFile': cert_dir + '/fullchain.pem',
+            'keyFile': cert_dir + '/privkey.pem', 'oneTimeLoading': False, 'usage': 'encipherment'}]}}
+payload = {'remark': 'Hysteria2', 'enable': True, 'listen': '0.0.0.0', 'port': 443,
+    'protocol': 'hysteria', 'total': 0, 'expiryTime': 0, 'settings': json.dumps(settings),
+    'streamSettings': json.dumps(stream), 'sniffing': json.dumps({'enabled': False})}
+with open(output, 'w', encoding='utf-8') as f:
+    json.dump(payload, f)
+query = urllib.parse.urlencode({'sni': domain, 'alpn': 'h3'})
+print(f'hysteria2://{auth}@{domain}:443?{query}#Hysteria2')
+PY
+}
+
+# Login replaces the session, so its anonymous CSRF token cannot authorize API writes.
+panel_csrf_token() {
+    local url=$1 cookies=$2
+    curl -fsS --noproxy '*' --connect-timeout 5 --max-time 15 \
         -b "$cookies" -c "$cookies" "$url/csrf-token" | python3 -c '
 import json, sys
 p = json.load(sys.stdin)
 token = p.get("obj")
 assert p.get("success") is True and isinstance(token, str) and token
 print(token)
-')
+'
+}
+
+panel_login() {
+    local url=$1 user=$2 pass=$3 cookies=$4 csrf_token
+    csrf_token=$(panel_csrf_token "$url" "$cookies")
     curl -fsS --noproxy '*' --connect-timeout 5 --max-time 15 \
         -b "$cookies" -c "$cookies" -H "X-CSRF-Token: $csrf_token" \
         --data-urlencode "username=$user" --data-urlencode "password=$pass" \
@@ -270,29 +307,73 @@ if len(sys.argv) > 5:
 PY
 }
 
+read_hysteria_inbound() {
+    python3 - "$@" <<'PY'
+import json, sys
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+def obj(value):
+    return json.loads(value) if isinstance(value, str) else value
+def matches(actual, expected):
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and all(k in actual and matches(actual[k], v) for k, v in expected.items())
+    if isinstance(expected, list):
+        return isinstance(actual, list) and len(actual) == len(expected) and all(matches(a, e) for a, e in zip(actual, expected))
+    return type(actual) is type(expected) and actual == expected
+response = json.load(open(sys.argv[1]))
+require(response.get('success') is True, 'Panel rejected inbound list request')
+items = [x for x in response['obj'] if x.get('port') == 443]
+require(len(items) == 1, 'Expected exactly one Hysteria2 inbound on port 443')
+actual, expected = items[0], json.load(open(sys.argv[2]))
+for key in ('settings', 'streamSettings', 'sniffing'):
+    actual[key], expected[key] = obj(actual.get(key)), obj(expected[key])
+expected.pop('remark')
+require(matches(actual, expected), 'Hysteria2 inbound differs from saved configuration; refusing to modify it')
+stream = actual['streamSettings']
+mask = stream.get('finalmask', {})
+require(isinstance(mask, dict) and not any(mask.values()) and not stream['hysteriaSettings'].get('auth'),
+        'Unexpected Hysteria2 authentication or packet mask; refusing to modify it')
+PY
+}
+
 reconcile_inbound() {
-    local count
+    local kind=${1:-reality} port=8443 payload="$state_dir/inbound.json" verified=$inbound_done count csrf_token
+    case "$kind" in
+        reality) ;;
+        hysteria) port=443; payload="$state_dir/hysteria.json"; verified=$hy2_done ;;
+        *) die 'Unknown inbound kind.' ;;
+    esac
     curl -fsS --noproxy '*' --max-time 15 -b "$temp/cookies" \
         "http://127.0.0.1:4772/$base/panel/api/inbounds/list" > "$temp/list.json"
-    count=$(python3 - "$temp/list.json" <<'PY'
+    count=$(python3 - "$temp/list.json" "$port" <<'PY'
 import json, sys
 p = json.load(open(sys.argv[1]))
 if p.get('success') is not True or not isinstance(p.get('obj'), list):
     raise SystemExit('Panel rejected inbound list request')
-print(sum(x.get('port') == 8443 for x in p['obj']))
+print(sum(x.get('port') == int(sys.argv[2]) for x in p['obj']))
 PY
     )
     if [[ "$count" == 0 ]]; then
-        [[ "$inbound_done" == 0 ]] || die 'Previously verified inbound is missing; refusing to recreate it.'
+        [[ "$verified" == 0 ]] || die 'Previously verified inbound is missing; refusing to recreate it.'
+        if [[ "$kind" == hysteria ]]; then
+            [[ -z "$(ss -H -lun 'sport = :443')" ]] || die 'UDP port 443 is already in use; refusing to create Hysteria2.'
+        fi
+        csrf_token=$(panel_csrf_token "http://127.0.0.1:4772/$base" "$temp/cookies")
         curl -fsS --noproxy '*' --max-time 20 -b "$temp/cookies" -c "$temp/cookies" \
             -H "X-CSRF-Token: $csrf_token" -H 'Content-Type: application/json' \
-            --data-binary "@$state_dir/inbound.json" "http://127.0.0.1:4772/$base/panel/api/inbounds/add" > "$temp/add.json"
-        python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("success") is True else "Panel rejected Reality inbound")' "$temp/add.json"
+            --data-binary "@$payload" "http://127.0.0.1:4772/$base/panel/api/inbounds/add" > "$temp/add.json"
+        python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("success") is True else "Panel rejected inbound")' "$temp/add.json"
         curl -fsS --noproxy '*' --max-time 15 -b "$temp/cookies" \
             "http://127.0.0.1:4772/$base/panel/api/inbounds/list" > "$temp/list.json"
     fi
-    read_inbound "$temp/list.json" "$cover" "$client_id" "$temp/verified.json" "$state_dir/inbound.json"
-    inbound_done=1
+    if [[ "$kind" == hysteria ]]; then
+        read_hysteria_inbound "$temp/list.json" "$payload"
+        hy2_done=1
+    else
+        read_inbound "$temp/list.json" "$cover" "$client_id" "$temp/verified.json" "$payload"
+        inbound_done=1
+    fi
     save_state
 }
 
@@ -343,9 +424,13 @@ print_details() {
     printf 'UUID: %s\nPublic key: %s\nShort ID: %s\n' "$client_id" "$public" "$short"
     printf '\nVLESS link:\n%s\n' "$link"
     printf '\n'
-    ui_line 36 '4. ПРОВЕРКИ И ХРАНЕНИЕ'
+    ui_line 36 '4. КЛИЕНТСКОЕ ПОДКЛЮЧЕНИЕ HYSTERIA2'
+    printf 'Server address: %s\nHysteria2 port: 443\nProtocol: Hysteria2\nTransport: UDP\nSecurity: TLS\nSNI: %s\n' "$cover" "$cover"
+    printf 'Auth: %s\nCertificate: /etc/letsencrypt/live/%s/fullchain.pem\nPrivate key: /etc/letsencrypt/live/%s/privkey.pem\n' "$hy2_auth" "$cover" "$cover"
+    printf '\nHysteria2 link:\n%s\n\n' "$hy2_link"
+    ui_line 36 '5. ПРОВЕРКИ И ХРАНЕНИЕ'
     printf '%s\n' 'Параметры подключения и API проверены локально на VPS.'
-    ui_line 33 '[ ! ] Доступ с основной панели и работа реального VLESS-клиента требуют отдельной проверки.'
+    ui_line 33 '[ ! ] Доступ с основной панели и работа реальных VLESS/Hysteria2-клиентов требуют отдельной проверки.'
     printf 'Saved to: %s (root only)\n' "$result"
 }
 
@@ -405,7 +490,7 @@ print_banner() {
 |_| \_|_____|   \_/\_/        |_| \_|\___/|____/|_____|
 
   Установка ноды 3x-ui / Ubuntu 22.04 и 24.04
-  Nginx / Let's Encrypt / VLESS Reality
+  Nginx / Let's Encrypt / VLESS Reality / Hysteria2
 
 BANNER
     ui_line 36 '  --------------------------------------------------------'
@@ -430,6 +515,7 @@ main() {
     local result=/root/3xui-node-credentials.txt
     local panel cover email username password base private='' public='' short='' client_id=''
     local install_started=0 install_done=0 configured=0 token_started=0 inbound_done=0 completed=0
+    local hy2_auth='' hy2_done=0
     if [[ "$resume" == 1 ]]; then
         [[ -d "$state_dir" && ! -L "$state_dir" ]] || die 'No resumable state. Legacy installations cannot be adopted automatically.'
         [[ $(stat -c '%u:%a' "$state_dir") == 0:700 ]] || die 'Installation state directory must be owned by root with mode 700.'
@@ -463,6 +549,7 @@ main() {
         for port in 80 443 8443 4772; do
             [[ -z "$(ss -H -ltn "sport = :$port")" ]] || die "TCP port $port is already in use."
         done
+        [[ -z "$(ss -H -lun 'sport = :443')" ]] || die 'UDP port 443 is already in use.'
         username=$(openssl rand -hex 5)
         password=$(openssl rand -hex 12)
         base=$(openssl rand -hex 9)
@@ -655,6 +742,7 @@ EOF
     if command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
         ufw allow 80/tcp
         ufw allow 443/tcp
+        ufw allow 443/udp
         ufw allow 8443/tcp
     fi
     begin_step 5 "Выпуск сертификатов Let's Encrypt"
@@ -678,9 +766,9 @@ EOF
     wait_for_http 'Panel HTTPS' "https://$panel/$base/" --resolve "$panel:443:127.0.0.1"
     wait_for_http 'Camouflage HTTPS' "https://$cover/" --resolve "$cover:443:127.0.0.1"
 
-    begin_step 8 'Настройка и проверка VLESS Reality'
+    begin_step 8 'Настройка и проверка VLESS Reality и Hysteria2'
     diagnostic_service=x-ui
-    local xray keys link i
+    local xray keys link hy2_link i
     xray=$(find /usr/local/x-ui/bin -maxdepth 1 -type f -name 'xray-linux-*' -print -quit)
     [[ -n "$xray" && -x "$xray" ]] || die 'Xray binary not found.'
     if [[ -z "$private" ]]; then
@@ -703,6 +791,20 @@ EOF
         sleep 1
     done
     [[ -n "$(ss -H -ltn 'sport = :8443')" ]] || die 'Xray has not opened port 8443. Check journalctl -u x-ui.'
+    if [[ -z "$hy2_auth" ]]; then
+        hy2_auth=$(openssl rand -hex 24)
+        save_state
+    fi
+    [[ -s /etc/letsencrypt/live/"$cover"/fullchain.pem && -s /etc/letsencrypt/live/"$cover"/privkey.pem ]] \
+        || die 'Camouflage domain certificate or private key is missing.'
+    hy2_link=$(make_hysteria_payload "$cover" "$hy2_auth" "$temp/hysteria.json")
+    mv -f -- "$temp/hysteria.json" "$state_dir/hysteria.json"
+    reconcile_inbound hysteria
+    for ((i=0; i<20; i++)); do
+        if [[ -n "$(ss -H -lun 'sport = :443')" ]]; then break; fi
+        sleep 1
+    done
+    [[ -n "$(ss -H -lun 'sport = :443')" ]] || die 'Xray has not opened UDP port 443. Check journalctl -u x-ui.'
     begin_step 9 'Запуск Fail2ban'
     diagnostic_service=fail2ban
     systemctl enable --now fail2ban
@@ -718,7 +820,7 @@ EOF
     printf '\n'
     ui_line 32 '  [ OK ] Установка NEW-NODE завершена'
     print_details
-    ui_line 33 '  [ ! ] Не публикуйте пароль, API-токен и VLESS-ссылку.'
+    ui_line 33 '  [ ! ] Не публикуйте пароль, API-токен и ссылки VLESS/Hysteria2.'
 
     rm -rf -- "$temp"
     trap - EXIT

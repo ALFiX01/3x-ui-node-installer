@@ -38,6 +38,10 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn('/10]', report)
         self.assertIn('Panel: https://', report)
         self.assertIn('VLESS link:', report)
+        self.assertIn('Hysteria2 link:', report)
+        entries = json.loads((self.work / 'inbounds.json').read_text())
+        self.assertEqual({x['protocol'] for x in entries}, {'vless', 'hysteria'})
+        self.assertIn('ufw allow 443/udp', (self.work / 'calls.log').read_text())
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=ROOT)
@@ -81,7 +85,7 @@ class InstallerTests(unittest.TestCase):
         for directory in ("root", "run/lock", "proc/sys/kernel/random"):
             (self.work / "machine" / directory).mkdir(parents=True)
         (self.work / "machine/proc/sys/kernel/random/uuid").write_text("12345678-1234-4234-8234-123456789abc\n")
-        for command in ("curl", "apt-get", "dig", "ss", "stat", "flock", "nginx", "systemctl", "certbot", "jq", "sleep", "ln", "readlink"):
+        for command in ("curl", "apt-get", "dig", "ss", "stat", "flock", "nginx", "systemctl", "certbot", "jq", "sleep", "ln", "readlink", "ufw"):
             script = self.work / command
             script.write_text(f'#!/bin/bash\npython3 fake_system.py {command} "$@"\n', newline="\n")
             script.chmod(0o755)
@@ -96,7 +100,7 @@ class InstallerTests(unittest.TestCase):
         )
 
     def test_full_install_resume_after_each_recoverable_failure(self):
-        for fault in ("certificate", "download", "settings", "start-panel", "https", "add-response", "token-check"):
+        for fault in ("certificate", "download", "settings", "start-panel", "https", "add-response", "hysteria-add-response", "token-check"):
             with self.subTest(fault=fault):
                 # Each scenario gets a separate VPS and a new shell process on retry.
                 case = InstallerTests()
@@ -110,7 +114,7 @@ class InstallerTests(unittest.TestCase):
                     state_file = case.work / "machine/root/.3xui-node-install/state.json"
                     finished = json.loads(state_file.read_text())
                     self.assertEqual(finished["completed"], "1")
-                    for name in ("username", "password", "base", "private", "public", "short", "client_id"):
+                    for name in ("username", "password", "base", "private", "public", "short", "client_id", "hy2_auth"):
                         if saved[name]:
                             self.assertEqual(saved[name], finished[name], name)
                     report = (case.work / "machine/root/3xui-node-credentials.txt").read_bytes()
@@ -120,7 +124,7 @@ class InstallerTests(unittest.TestCase):
                     calls = (case.work / "calls.log").read_text().splitlines()
                     for prefix in ("upstream ", "keygen ", "panel-cli setting -getApiToken"):
                         self.assertEqual(sum(x.startswith(prefix) for x in calls), 1, prefix)
-                    self.assertEqual(len(json.loads((case.work / "inbounds.json").read_text())), 1)
+                    self.assertEqual(len(json.loads((case.work / "inbounds.json").read_text())), 2)
                 finally:
                     case.doCleanups()
 
@@ -182,9 +186,38 @@ private='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 public='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
 short=0123456789abcdef; client_id=12345678-1234-4234-8234-123456789abc
 install_started=0; install_done=0; configured=0; token_started=0; inbound_done=0; completed=0
+hy2_auth=''; hy2_done=0
 csrf_token=test-csrf
 temp=$PWD; result=$PWD/report
 """
+
+    def authenticated_inbound_setup(self):
+        self.fake_vps()
+        (self.work / "login.json").write_text(json.dumps({
+            "XUI_USERNAME": "0123456789", "XUI_PASSWORD": "012345678901234567890123"}))
+        return self.identity() + '''
+make_payload "$cover" "$private" "$public" "$short" "$client_id" "$state_dir/inbound.json" >/dev/null
+panel_login "http://127.0.0.1:4772/$base" "$username" "$password" "$temp/cookies" > "$temp/login-response.json"
+jq -e '.success == true' "$temp/login-response.json" >/dev/null
+reconcile_inbound
+'''
+
+    def test_inbound_uses_csrf_from_authenticated_session(self):
+        self.bash(self.authenticated_inbound_setup())
+        self.assertEqual(len(json.loads((self.work / "inbounds.json").read_text())), 1)
+        calls = (self.work / "calls.log").read_text().splitlines()
+        csrf = [i for i, call in enumerate(calls) if call.endswith('/csrf-token')]
+        login = next(i for i, call in enumerate(calls) if call.endswith('/login'))
+        add = next(i for i, call in enumerate(calls) if call.endswith('/inbounds/add'))
+        self.assertEqual(len(csrf), 2)
+        self.assertLess(csrf[0], login)
+        self.assertLess(login, csrf[1])
+        self.assertLess(csrf[1], add)
+
+    def test_csrf_refresh_failure_stops_before_inbound_mutation(self):
+        self.bash(self.authenticated_inbound_setup(), env_extra={"FAIL_ON": "csrf-refresh"}, ok=False)
+        self.assertTrue((self.work / "failed-csrf-refresh").exists())
+        self.assertFalse((self.work / "inbounds.json").exists())
 
     def test_domain_validation(self):
         self.bash("""
@@ -200,6 +233,87 @@ done
         self.assertEqual(json.loads(payload["settings"])["clients"][0]["id"], "12345678-1234-4234-8234-123456789abc")
         self.assertIn("cover.example.com:8443?", r.stdout)
         self.assertEqual(json.loads(payload["streamSettings"])["realitySettings"]["privateKey"], "a" * 43)
+
+    def test_hysteria_payload_uses_cover_certificate_and_domain(self):
+        r = self.bash('make_hysteria_payload cover.example.com ' + 'c' * 48 + ' payload.json\n')
+        p = json.loads((self.work / 'payload.json').read_text())
+        self.assertEqual((p['protocol'], p['port']), ('hysteria', 443))
+        settings, stream = json.loads(p['settings']), json.loads(p['streamSettings'])
+        self.assertEqual(settings['version'], 2)
+        self.assertEqual(settings['clients'][0]['auth'], 'c' * 48)
+        self.assertEqual((stream['network'], stream['security']), ('hysteria', 'tls'))
+        self.assertEqual(stream['hysteriaSettings']['version'], 2)
+        self.assertEqual(stream['tlsSettings']['serverName'], 'cover.example.com')
+        self.assertEqual(stream['tlsSettings']['alpn'], ['h3'])
+        cert = stream['tlsSettings']['certificates'][0]
+        self.assertEqual(cert['certificateFile'], '/etc/letsencrypt/live/cover.example.com/fullchain.pem')
+        self.assertEqual(cert['keyFile'], '/etc/letsencrypt/live/cover.example.com/privkey.pem')
+        self.assertFalse(cert['oneTimeLoading'])
+        self.assertIn('hysteria2://' + 'c' * 48 + '@cover.example.com:443?', r.stdout)
+        self.assertIn('sni=cover.example.com', r.stdout)
+        self.assertNotIn('insecure=1', r.stdout)
+
+    def hysteria_setup(self):
+        return self.authenticated_inbound_setup() + '''
+hy2_auth=cccccccccccccccccccccccccccccccccccccccccccccccc
+make_hysteria_payload "$cover" "$hy2_auth" "$state_dir/hysteria.json" >/dev/null
+reconcile_inbound hysteria
+'''
+
+    def test_hysteria_resume_reuses_inbound_and_accepts_object_settings(self):
+        self.bash(self.hysteria_setup() + '''
+python3 -c 'import json; p="inbounds.json"; d=json.load(open(p)); h=d[-1]; h["settings"]=json.loads(h["settings"]); h["streamSettings"]=json.loads(h["streamSettings"]); h["sniffing"]=json.loads(h["sniffing"]); json.dump(d,open(p,"w"))'
+reconcile_inbound hysteria
+''')
+        self.assertEqual(len(json.loads((self.work / 'inbounds.json').read_text())), 2)
+        self.assertEqual(json.loads((self.work / 'state/state.json').read_text())['hy2_done'], '1')
+
+    def test_hysteria_resume_refuses_changed_credentials_tls_or_limits(self):
+        self.bash(self.hysteria_setup())
+        original = json.loads((self.work / 'inbounds.json').read_text())
+        for field in ('auth', 'domain', 'certificate', 'key', 'version', 'enable', 'total', 'finalmask'):
+            with self.subTest(field=field):
+                entries = json.loads(json.dumps(original))
+                h = entries[-1]
+                settings, stream = json.loads(h['settings']), json.loads(h['streamSettings'])
+                if field == 'auth':
+                    settings['clients'][0]['auth'] = 'another-password'
+                elif field == 'domain':
+                    stream['tlsSettings']['serverName'] = 'other.example.com'
+                elif field in ('certificate', 'key'):
+                    stream['tlsSettings']['certificates'][0][field + 'File'] = '/other.pem'
+                elif field == 'version':
+                    settings['version'] = 1
+                elif field == 'finalmask':
+                    stream['finalmask'] = {'udp': [{'type': 'salamander', 'settings': {'password': 'other'}}]}
+                else:
+                    h[field] = False if field == 'enable' else 1
+                h['settings'], h['streamSettings'] = json.dumps(settings), json.dumps(stream)
+                (self.work / 'inbounds.json').write_text(json.dumps(entries))
+                r = self.bash(self.identity() + 'load_state\nreconcile_inbound hysteria\n', ok=False)
+                self.assertIn('Hysteria2', r.stderr)
+                self.assertEqual(json.loads((self.work / 'inbounds.json').read_text()), entries)
+
+    def test_deleted_verified_hysteria_is_not_recreated(self):
+        self.bash(self.hysteria_setup())
+        entries = json.loads((self.work / 'inbounds.json').read_text())[:1]
+        (self.work / 'inbounds.json').write_text(json.dumps(entries))
+        r = self.bash(self.identity() + 'load_state\nreconcile_inbound hysteria\n', ok=False)
+        self.assertIn('refusing to recreate', r.stderr)
+        self.assertEqual(json.loads((self.work / 'inbounds.json').read_text()), entries)
+
+    def test_legacy_state_migrates_without_changing_reality_identity(self):
+        self.bash(self.identity() + '''
+install_started=1; install_done=1; configured=1; inbound_done=1; token_started=1; completed=1
+save_state
+python3 -c 'import json; p="state/state.json"; d=json.load(open(p)); d["version"]=1; d.pop("hy2_auth",None); d.pop("hy2_done",None); json.dump(d,open(p,"w"))'
+load_state
+[[ -z "$hy2_auth" && "$hy2_done" == 0 && "$completed" == 0 && "$inbound_done" == 1 ]]
+[[ "$client_id" == 12345678-1234-4234-8234-123456789abc ]]
+save_state
+''')
+        state = json.loads((self.work / 'state/state.json').read_text())
+        self.assertEqual(state['version'], 2)
 
     def test_state_roundtrip_is_data_not_shell(self):
         self.bash(self.identity() + """
@@ -254,6 +368,7 @@ make_payload "$cover" "$private" "$public" "$short" "$client_id" "$state_dir/inb
 [[ -f server.json ]] || python3 -c 'import json; json.dump({"success":True,"obj":[]},open("server.json","w"))'
 curl() {
     case "${*: -1}" in
+        */csrf-token) printf '{"success":true,"obj":"test-csrf"}' ;;
         */inbounds/list) cat server.json ;;
         */inbounds/add)
             echo add >> mutations

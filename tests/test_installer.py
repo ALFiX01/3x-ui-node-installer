@@ -41,6 +41,10 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('Hysteria2 link:', report)
         entries = json.loads((self.work / 'inbounds.json').read_text())
         self.assertEqual({x['protocol'] for x in entries}, {'vless', 'hysteria'})
+        hy2 = next(x for x in entries if x['protocol'] == 'hysteria')
+        cover = json.loads(hy2['streamSettings'])['hysteriaSettings']['masquerade']
+        self.assertEqual(cover['type'], 'file')
+        self.assertTrue((self.work / cover['dir'] / 'index.html').is_file())
         self.assertIn('ufw allow 443/udp', (self.work / 'calls.log').read_text())
 
     def setUp(self):
@@ -243,6 +247,8 @@ done
         self.assertEqual(settings['clients'][0]['auth'], 'c' * 48)
         self.assertEqual((stream['network'], stream['security']), ('hysteria', 'tls'))
         self.assertEqual(stream['hysteriaSettings']['version'], 2)
+        self.assertEqual(stream['hysteriaSettings']['masquerade'],
+                         {'type': 'file', 'dir': '/var/www/3xui-cover'})
         self.assertEqual(stream['tlsSettings']['serverName'], 'cover.example.com')
         self.assertEqual(stream['tlsSettings']['alpn'], ['h3'])
         cert = stream['tlsSettings']['certificates'][0]
@@ -267,6 +273,19 @@ reconcile_inbound hysteria
 ''')
         self.assertEqual(len(json.loads((self.work / 'inbounds.json').read_text())), 2)
         self.assertEqual(json.loads((self.work / 'state/state.json').read_text())['hy2_done'], '1')
+
+    def test_hysteria_resume_reuses_legacy_inbound_without_masquerade(self):
+        self.bash(self.hysteria_setup())
+        path = self.work / 'inbounds.json'
+        entries = json.loads(path.read_text())
+        hy2 = next(x for x in entries if x['protocol'] == 'hysteria')
+        stream = json.loads(hy2['streamSettings'])
+        del stream['hysteriaSettings']['masquerade']
+        hy2['streamSettings'] = json.dumps(stream)
+        path.write_text(json.dumps(entries))
+
+        self.bash(self.identity() + 'load_state\nreconcile_inbound hysteria\n')
+        self.assertEqual(json.loads(path.read_text()), entries)
 
     def test_hysteria_resume_refuses_changed_credentials_tls_or_limits(self):
         self.bash(self.hysteria_setup())

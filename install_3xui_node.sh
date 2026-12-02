@@ -210,7 +210,8 @@ settings = {'version': 2, 'clients': [{'auth': auth, 'email': 'node-hysteria2-cl
     'enable': True, 'limitIp': 0, 'totalGB': 0, 'expiryTime': 0, 'subId': auth[:16]}]}
 cert_dir = '/etc/letsencrypt/live/' + domain
 stream = {'network': 'hysteria', 'security': 'tls',
-    'hysteriaSettings': {'version': 2, 'udpIdleTimeout': 60},
+    'hysteriaSettings': {'version': 2, 'udpIdleTimeout': 60,
+        'masquerade': {'type': 'file', 'dir': '/var/www/3xui-cover'}},
     'tlsSettings': {'serverName': domain, 'minVersion': '1.3', 'maxVersion': '1.3',
         'alpn': ['h3'], 'settings': {'fingerprint': ''},
         'certificates': [{'certificateFile': cert_dir + '/fullchain.pem',
@@ -329,8 +330,12 @@ actual, expected = items[0], json.load(open(sys.argv[2]))
 for key in ('settings', 'streamSettings', 'sniffing'):
     actual[key], expected[key] = obj(actual.get(key)), obj(expected[key])
 expected.pop('remark')
-require(matches(actual, expected), 'Hysteria2 inbound differs from saved configuration; refusing to modify it')
 stream = actual['streamSettings']
+# An inbound found before the POST may have been created by an older installer.
+transport = stream.get('hysteriaSettings') if isinstance(stream, dict) else None
+if sys.argv[3] != '0' and isinstance(transport, dict) and transport.get('masquerade') is None:
+    expected['streamSettings']['hysteriaSettings'].pop('masquerade')
+require(matches(actual, expected), 'Hysteria2 inbound differs from saved configuration; refusing to modify it')
 mask = stream.get('finalmask', {})
 require(isinstance(mask, dict) and not any(mask.values()) and not stream['hysteriaSettings'].get('auth'),
         'Unexpected Hysteria2 authentication or packet mask; refusing to modify it')
@@ -368,7 +373,7 @@ PY
             "http://127.0.0.1:4772/$base/panel/api/inbounds/list" > "$temp/list.json"
     fi
     if [[ "$kind" == hysteria ]]; then
-        read_hysteria_inbound "$temp/list.json" "$payload"
+        read_hysteria_inbound "$temp/list.json" "$payload" "$count"
         hy2_done=1
     else
         read_inbound "$temp/list.json" "$cover" "$client_id" "$temp/verified.json" "$payload"
